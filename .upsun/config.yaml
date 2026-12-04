@@ -1,0 +1,92 @@
+# POC: a PHP/Symfony app next to the official RabbitMQ image run as a docker:1
+# application instead of the managed rabbitmq service, so the stream plugin can
+# be enabled and super streams used.
+#
+# compose.yaml mirrors this file for local runs.
+
+applications:
+  app:
+    source:
+      root: app
+    type: "php:8.5"
+    runtime:
+      extensions:
+        - sockets # php-amqplib
+    build:
+      flavor: none
+    dependencies:
+      php:
+        composer/composer: "^2"
+    variables:
+      env:
+        APP_ENV: prod
+        APP_DEBUG: "0"
+        # The RabbitMQ user: the rabbitmq app creates it and this app logs in with it.
+        # Set here only: the rabbitmq app reuses the value through the YAML alias.
+        RMQ_USER: &rmq_user poc
+    hooks:
+      build: |
+        set -eux
+        composer install --no-dev --no-interaction --no-progress --optimize-autoloader
+      deploy: |
+        set -eux
+        php bin/console cache:clear
+    relationships:
+      # Points at the rabbitmq app's http endpoint (the management API, via nginx).
+      # The PHP app reaches AMQP (5672) and streams (5552) on the same host: rabbitmq.internal.
+      rabbitmq:
+        service: rabbitmq
+        endpoint: http
+    mounts:
+      "/var":
+        source: storage
+        source_path: var
+    web:
+      locations:
+        "/":
+          root: public
+          expires: -1
+          passthru: /index.php
+
+  rabbitmq:
+    source:
+      root: rabbitmq
+    type: "docker:1"
+    image:
+      # Official image, pinned: a moving tag is not re-pulled on redeploy.
+      name: "rabbitmq:4.4.1-management"
+    container_profile: HIGH_MEMORY
+    variables:
+      env:
+        RMQ_USER: *rmq_user # set in the app's variables above
+        # Stream clients connect to the host the broker advertises for partition leaders,
+        # so it must be the name the app reaches this container by: <relationship>.internal.
+        # The app's relationship to this app is named "rabbitmq": rename both together.
+        RMQ_ADVERTISED_HOST: rabbitmq.internal
+        # Fixed node name: the data directory is named after it and must survive redeploys.
+        RABBITMQ_NODENAME: rabbit@localhost
+        RABBITMQ_USE_LONGNAME: "false"
+    web:
+      upstream:
+        socket_family: tcp
+      commands:
+        # Runs rabbitmq/start.sh: Upsun copies this app's source root (rabbitmq/) to the
+        # root of the image filesystem, so the script is /start.sh in the container.
+        start: sh /start.sh
+      locations:
+        "/":
+          passthru: true
+    mounts:
+      # Messages, stream segments, offsets and the Erlang cookie, on local disk:
+      # RabbitMQ advises against network file systems, and storage mounts are NFS.
+      # An instance mount is a fixed 8 GB that resources:set can't change, so keep
+      # stream retention below that. Keep this app at one instance: instances would
+      # not form a cluster, so each would run its own separate broker.
+      "/var/lib/rabbitmq":
+        source: instance
+        source_path: rabbitmq
+
+routes:
+  "https://{default}/":
+    type: upstream
+    upstream: "app:http"

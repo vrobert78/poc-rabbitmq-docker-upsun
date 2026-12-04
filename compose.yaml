@@ -1,0 +1,77 @@
+# Local replica of the Upsun topology in .upsun/config.yaml:
+#   app       PHP/Symfony container
+#   rabbitmq  official rabbitmq image, run the way the Upsun docker:1 runtime runs it
+#
+#   docker compose up -d --build
+#   docker compose exec app php bin/console app:super-stream:verify
+name: poc-rabbitmq-super-streams
+
+services:
+  rabbitmq:
+    image: rabbitmq:4.4.1-management # same image as .upsun/config.yaml
+    # Mimic the Upsun docker:1 runtime: read-only image filesystem, uid 10000,
+    # writable /tmp /run /var/log, persistent mount on /var/lib/rabbitmq.
+    user: "10000:10000"
+    read_only: true
+    # Same size as the Upsun container (HIGH_MEMORY, 0.5 CPU). The start script reads these from the cgroup.
+    cpus: 0.5
+    mem_limit: 1408m
+    tmpfs:
+      - /tmp
+      - /run
+      - /var/log
+    entrypoint: ["sh", "/start.sh"] # same command as on Upsun
+    environment:
+      PORT: "15672" # Upsun assigns $PORT when web.commands.start is set
+      HOME: /app # as on Upsun, whose HOME=/app wins over the image's HOME
+      RMQ_USER: &rmq-user poc # the app logs in with the same user
+      # As on Upsun, both containers derive the RabbitMQ password from the project
+      # entropy, so local runs test the derivation in rabbitmq/start.sh and in the app.
+      PLATFORM_PROJECT_ENTROPY: &entropy poc-local-entropy
+      RMQ_ADVERTISED_HOST: rabbitmq # the name the app reaches this container by
+      RABBITMQ_NODENAME: rabbit@localhost
+      RABBITMQ_USE_LONGNAME: "false"
+    volumes:
+      - ./rabbitmq/start.sh:/start.sh:ro # where Upsun puts it too
+      - rabbitmq-data:/var/lib/rabbitmq
+    ports: # on this machine only: the credentials are in this file
+      - "127.0.0.1:5672:5672"
+      - "127.0.0.1:5552:5552"
+      - "127.0.0.1:15672:15672"
+    healthcheck:
+      # CLI tools need the Erlang cookie too, which is in /var/lib/rabbitmq, not in the overridden HOME.
+      test: ["CMD", "env", "HOME=/var/lib/rabbitmq", "rabbitmq-diagnostics", "-q", "check_port_listener", "5552"]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+    depends_on:
+      rabbitmq-volume-init:
+        condition: service_completed_successfully
+
+  # Upsun mounts are owned by the app user; a fresh Docker volume is not.
+  rabbitmq-volume-init:
+    image: rabbitmq:4.4.1-management
+    user: root
+    entrypoint: ["chown", "-R", "10000:10000", "/var/lib/rabbitmq"]
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+
+  app:
+    build: docker/php
+    working_dir: /app
+    command: ["sh", "-c", "composer install --no-interaction --no-progress && exec php -S 0.0.0.0:8000 -t public"]
+    environment:
+      RMQ_HOST: rabbitmq
+      RMQ_MANAGEMENT_URL: http://rabbitmq:15672
+      RMQ_USER: *rmq-user
+      PLATFORM_PROJECT_ENTROPY: *entropy
+    volumes:
+      - ./app:/app
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+
+volumes:
+  rabbitmq-data:

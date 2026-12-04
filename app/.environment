@@ -1,0 +1,5 @@
+# Sourced by Upsun in the app container (runtime, hooks, SSH).
+# A stable per-project secret for Symfony, without committing one. It gets its own
+# salt: the RabbitMQ password is derived from the same entropy (rabbitmq/start.sh),
+# so APP_SECRET must not be the raw entropy.
+export APP_SECRET="${APP_SECRET:-$(printf "%s" "${PLATFORM_PROJECT_ENTROPY}app_secret" | sha256sum | cut -c1-32)}"
